@@ -6,208 +6,82 @@
 //
 
 #import "Settings.h"
-#import <CoreFoundation/CFPreferences.h>
-#import <CoreFoundation/CoreFoundation.h>
+#import "Jitouch-Swift.h"
+#import "GestureDevice.h"
 
-#define kGesture @"Gesture"
-#define kCommand @"Command"
-#define kIsAction @"IsAction"
-#define ModifierFlags @"ModifierFlags"
-#define kKeyCode @"KeyCode"
-#define kEnable @"Enable"
-
-#define ADD_GESTURE(a, gesture, command) [a addObject:[NSDictionary dictionaryWithObjectsAndKeys:gesture, @"Gesture", command, @"Command", @YES, @"IsAction", @0, @"ModifierFlags", @0, @"KeyCode", [NSNumber numberWithInt:NSOnState], @"Enable", nil]];
-
+NSString * const JTSettingsSaveFailed = @"JTSettingsSaveFailed";
 NSMutableDictionary *settings;
-NSMutableDictionary *trackpadMap;
-NSMutableDictionary *magicMouseMap;
-NSMutableDictionary *recognitionMap;
+static NSArray *commandMaps;
 
 //General
-float clickSpeed;
-float stvt;
-int enAll;
-int logLevel;
+_Atomic(float) clickSpeed;
+_Atomic(float) stvt;
+_Atomic(int) enAll;
+_Atomic(int) logLevel;
 
 //Trackpad
-int enTPAll;
-int enHanded;
+_Atomic(int) enTPAll;
+_Atomic(int) enHanded;
 
 //Magic Mouse
-int enMMAll;
-int enMMHanded;
+_Atomic(int) enMMAll;
+_Atomic(int) enMMHanded;
 
 //Character Recognition
-int enCharRegTP;
-int enCharRegMM;
-float charRegIndexRingDistance;
-int charRegMouseButton;
-int enOneDrawing, enTwoDrawing;
+_Atomic(int) enCharRegTP;
+_Atomic(int) enCharRegMM;
+_Atomic(float) charRegIndexRingDistance;
+_Atomic(int) charRegMouseButton;
+_Atomic(int) enOneDrawing, enTwoDrawing;
 
 NSMutableArray *trackpadCommands;
 NSMutableArray *magicMouseCommands;
 NSMutableArray *recognitionCommands;
 
-BOOL hasloaded;
-
-BOOL isPrefPane;
-
-
 @implementation Settings
 
-static int notSynchronize;
-
-+ (void)noteSettingsUpdated2 {
-    NSAutoreleasePool *autoreleasepool = [[NSAutoreleasePool alloc] init];
-    [[NSDistributedNotificationCenter defaultCenter] postNotificationName: @"My Notification2"
-                                                                   object: @"com.jitouch.Jitouch.PrefpaneTarget2"
-                                                                 userInfo: @{
-     @"enAll": [NSNumber numberWithInt:enAll]
-     }
-                                                       deliverImmediately: YES];
-    [autoreleasepool release];
++ (BOOL)synchronizePreferences {
+    return CFPreferencesAppSynchronize(appID);
 }
 
-
-+ (void)setKey:(NSString*)aKey withInt:(int)aValue{
-    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &aValue);
-    CFPreferencesSetAppValue((CFStringRef)aKey, value, appID);
-    CFRelease(value);
-    if (!notSynchronize)
-        CFPreferencesAppSynchronize(appID);
-}
-
-+ (void)setKey:(NSString*)aKey withFloat:(float)aValue{
-    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &aValue);
-    CFPreferencesSetAppValue((CFStringRef)aKey, value, appID);
-    CFRelease(value);
-    if (!notSynchronize)
-        CFPreferencesAppSynchronize(appID);
-}
-
-+ (void)setKey:(NSString*)aKey with:(id)aValue {
-    CFPropertyListRef value = (CFPropertyListRef)aValue;
-    CFPreferencesSetAppValue((CFStringRef)aKey, value, appID);
-    //CFRelease(value);
-    if (!notSynchronize)
-        CFPreferencesAppSynchronize(appID);
-}
-
-+ (void)recognitionDefault {
-    NSMutableArray *gestures1 = [[NSMutableArray alloc] init];
-    ADD_GESTURE(gestures1, @"B", @"Launch Browser");
-    ADD_GESTURE(gestures1, @"F", @"Launch Finder");
-    ADD_GESTURE(gestures1, @"N", @"New");
-    ADD_GESTURE(gestures1, @"O", @"Open");
-    ADD_GESTURE(gestures1, @"S", @"Save");
-    ADD_GESTURE(gestures1, @"T", @"New Tab");
-    ADD_GESTURE(gestures1, @"Up", @"Copy");
-    ADD_GESTURE(gestures1, @"Down", @"Paste");
-
-    ADD_GESTURE(gestures1, @"/ Up", @"Maximize");
-    ADD_GESTURE(gestures1, @"Left", @"Maximize Left");
-    ADD_GESTURE(gestures1, @"Right", @"Maximize Right");
-    ADD_GESTURE(gestures1, @"/ Down", @"Un-Maximize");
-
-    NSDictionary *app1 = [NSDictionary dictionaryWithObjectsAndKeys:@"All Applications", @"Application", @"", @"Path", gestures1, @"Gestures", nil];
-
-    NSMutableArray *apps = [[NSMutableArray alloc] init];
-    [apps addObject:app1];
-
-    [Settings setKey:@"RecognitionCommands" with:apps];
-    [apps release];
-    [gestures1 release];
-}
-
-+ (void)trackpadDefault {
-    NSMutableArray *gestures1 = [[NSMutableArray alloc] init];
-    ADD_GESTURE(gestures1, @"One-Fix Left-Tap", @"Previous Tab");
-    ADD_GESTURE(gestures1, @"One-Fix Right-Tap", @"Next Tab");
-    ADD_GESTURE(gestures1, @"One-Fix One-Slide", @"Move / Resize");
-    ADD_GESTURE(gestures1, @"One-Fix Two-Slide-Down", @"Close / Close Tab");
-    ADD_GESTURE(gestures1, @"One-Fix-Press Two-Slide-Down", @"Quit");
-    ADD_GESTURE(gestures1, @"Two-Fix Index-Double-Tap", @"Refresh");
-    ADD_GESTURE(gestures1, @"Three-Finger Tap", @"Middle Click");
-    ADD_GESTURE(gestures1, @"Pinky-To-Index", @"Zoom");
-    ADD_GESTURE(gestures1, @"Index-To-Pinky", @"Minimize");
-    //ADD_GESTURE(gestures1, @"Left-Side Scroll", @"Auto Scroll");
-
-    NSDictionary *app1 = [NSDictionary dictionaryWithObjectsAndKeys:@"All Applications", @"Application", @"", @"Path", gestures1, @"Gestures", nil];
-
-    NSMutableArray *apps = [[NSMutableArray alloc] init];
-    [apps addObject:app1];
-
-    [Settings setKey:@"TrackpadCommands" with:apps];
-
-    [apps release];
-    [gestures1 release];
-}
-
-+ (void)magicMouseDefault {
-    NSMutableArray *gestures1 = [[NSMutableArray alloc] init];
-    ADD_GESTURE(gestures1, @"Middle-Fix Index-Near-Tap", @"Next Tab");
-    ADD_GESTURE(gestures1, @"Middle-Fix Index-Far-Tap", @"Previous Tab");
-    ADD_GESTURE(gestures1, @"Middle-Fix Index-Slide-Out", @"Close / Close Tab");
-    ADD_GESTURE(gestures1, @"Middle-Fix Index-Slide-In", @"Refresh");
-    ADD_GESTURE(gestures1, @"Three-Swipe-Up", @"Show Desktop");
-    ADD_GESTURE(gestures1, @"Three-Swipe-Down", @"Mission Control");
-    ADD_GESTURE(gestures1, @"V-Shape", @"Move / Resize");
-    ADD_GESTURE(gestures1, @"Middle Click", @"Middle Click");
-
-    NSDictionary *app1 = [NSDictionary dictionaryWithObjectsAndKeys:@"All Applications", @"Application", @"", @"Path", gestures1, @"Gestures", nil];
-
-    NSMutableArray *apps = [[NSMutableArray alloc] init];
-    [apps addObject:app1];
-    [Settings setKey:@"MagicMouseCommands" with:apps];
-    [apps release];
-    [gestures1 release];
-}
-
-+ (void)createDefaultPlist {
-    notSynchronize = 1;
-
-    //General
-    [Settings setKey:@"enAll" withInt:1];
-    [Settings setKey:@"ClickSpeed" withFloat:0.25];
-    [Settings setKey:@"Sensitivity" withFloat:4.6666];
-    [Settings setKey:@"ShowIcon" withInt:1];
-    [Settings setKey:@"Revision" withInt:kCurrentRevision];
-    [Settings setKey:@"LogLevel" withInt:0];
-
-    //Trackpad
-    [Settings setKey:@"enTPAll" withInt:1];
-    [Settings setKey:@"Handed" withInt:0];
-
-    //Magic Mouse
-    [Settings setKey:@"enMMAll" withInt:1];
-    [Settings setKey:@"MMHanded" withInt:0];
-
-    //Recognition
-    [Settings setKey:@"enCharRegTP" withInt:0];
-    [Settings setKey:@"enCharRegMM" withInt:0];
-    [Settings setKey:@"charRegMouseButton" withInt:0];
-    [Settings setKey:@"charRegIndexRingDistance" withFloat:0.33];
-    [Settings setKey:@"enOneDrawing" withInt:0];
-    [Settings setKey:@"enTwoDrawing" withInt:1];
-
-    [Settings trackpadDefault];
-    [Settings magicMouseDefault];
-    [Settings recognitionDefault];
-
-    CFPreferencesAppSynchronize(appID);
-
-    notSynchronize = 0;
-}
-
-+ (void)loadSettings2:(NSDictionary*)newSettings {
-    if (!newSettings)
-        return;
-
-    if (settings != newSettings) {
-        [settings release];
-        settings = [[NSMutableDictionary alloc] initWithDictionary:newSettings];
++ (BOOL)writeValues:(NSDictionary *)values {
+    BOOL saved = [JTPreferenceStore writeValues:values domain:(__bridge NSString *)appID synchronize:^BOOL{
+        return [self synchronizePreferences];
+    }];
+    if (!saved) {
+        NSLog(@"Failed to save Jitouch preferences");
+        [NSNotificationCenter.defaultCenter postNotificationName:JTSettingsSaveFailed object:nil];
     }
+    return saved;
+}
 
++ (BOOL)setValues:(NSDictionary *)values {
+    if (![self writeValues:values]) return NO;
+    [settings addEntriesFromDictionary:values];
+    return YES;
+}
+
++ (BOOL)setKey:(NSString *)key withInt:(int)value {
+    return [self setKey:key with:@(value)];
+}
+
++ (BOOL)setKey:(NSString *)key with:(id)value {
+    return [self setValues:@{key:value}];
+}
+
++ (BOOL)isAppleScript:(NSString *)path {
+    return path && [JTPreferenceStore isAppleScript:path];
+}
+
++ (NSURL *)websiteURL:(NSString *)address {
+    return [address isKindOfClass:NSString.class] ? [JTPreferenceStore websiteURL:address] : nil;
+}
+
++ (NSArray *)defaultCommandsForDevice:(int)device {
+    return [JTPreferenceStore defaultCommandsForDevice:device];
+}
+
++ (void)applyScalarSettings {
     //General
     enAll = [[settings objectForKey:@"enAll"] intValue];
     clickSpeed = [[settings objectForKey:@"ClickSpeed"] floatValue];
@@ -228,77 +102,69 @@ static int notSynchronize;
     enOneDrawing = [[settings objectForKey:@"enOneDrawing"] intValue];
     enTwoDrawing = [[settings objectForKey:@"enTwoDrawing"] intValue];
 
-    if (![settings objectForKey:@"charRegIndexRingDistance"])
-        charRegIndexRingDistance = 0.3;
-    else
-        charRegIndexRingDistance = [[settings objectForKey:@"charRegIndexRingDistance"] floatValue];
+    charRegIndexRingDistance = [settings[@"charRegIndexRingDistance"] floatValue];
+    charRegMouseButton = [settings[@"charRegMouseButton"] intValue];
+}
 
-    if (![settings objectForKey:@"charRegMouseButton"])
-        charRegMouseButton = 0;
-    else
-        charRegMouseButton = [[settings objectForKey:@"charRegMouseButton"] intValue];
-
-
++ (void)publishSettings {
+    [self applyScalarSettings];
     trackpadCommands = [settings objectForKey:@"TrackpadCommands"];
     magicMouseCommands = [settings objectForKey:@"MagicMouseCommands"];
     recognitionCommands = [settings objectForKey:@"RecognitionCommands"];
 
 
-    void (^optimize)(NSArray*, NSMutableDictionary*) = ^(NSArray *commands, NSMutableDictionary *map) {
-        for (NSDictionary *app in commands) {
-            NSString *appName = [app objectForKey:@"Application"];
-            if (!isPrefPane) {
-                if ([appName isEqualToString:@"Chrome"])
-                    appName = @"Google Chrome";
-                else if ([appName isEqualToString:@"Word"])
-                    appName = @"Microsoft Word";
-            }
+    // Build off-lock. Published maps are never mutated, even during an edit.
+    NSMutableArray *next = [[NSMutableArray alloc] initWithCapacity:3];
+    for (NSArray *commands in @[trackpadCommands, magicMouseCommands, recognitionCommands]) {
+        JTCommandResolver *resolver = [[JTCommandResolver alloc] initWithCommands:commands];
+        [next addObject:resolver];
+    }
+    // Release the old map after dropping the lock.
+    __attribute__((objc_precise_lifetime)) NSArray *previous;
+    @synchronized ([Settings class]) {
+        previous = commandMaps;
+        commandMaps = next;
+    }
+    (void)previous;
+}
 
-            NSMutableDictionary *gestures = [[NSMutableDictionary alloc] init];
-            for (NSDictionary *gesture in [app objectForKey:@"Gestures"]) {
-                [gestures setObject:gesture forKey:[gesture objectForKey:@"Gesture"]];
-            }
-            [map setObject:gestures forKey:appName];
-            [gestures release];
-        }
-    };
++ (JTCommandResolver *)resolverForDevice:(int)device {
+    if (device < TRACKPAD || device > CHARRECOGNITION) return nil;
+    @synchronized ([Settings class]) {
+        return commandMaps[device];
+    }
+}
 
-    // optimization for trackpad commands
-    [trackpadMap release];
-    trackpadMap = [[NSMutableDictionary alloc] init];
-    optimize(trackpadCommands, trackpadMap);
++ (NSString *)globalCommandForGesture:(NSString *)gesture device:(int)device
+                     needsApplication:(BOOL *)needsApplication {
+    JTCommandResolver *resolver = [self resolverForDevice:device];
+    *needsApplication = gesture && [resolver needsApplicationForGesture:gesture];
+    if (!gesture || *needsApplication) return nil;
+    return [resolver mappingForApplication:nil gesture:gesture includeUnassigned:NO][@"Command"];
+}
 
-    // optimization for magicmouse commands
-    [magicMouseMap release];
-    magicMouseMap = [[NSMutableDictionary alloc] init];
-    optimize(magicMouseCommands, magicMouseMap);
++ (NSDictionary *)mappingForDevice:(int)device application:(NSString *)app
+                          gesture:(NSString *)gesture includeUnassigned:(BOOL)includeUnassigned {
+    if (!gesture) return nil;
+    return [[self resolverForDevice:device] mappingForApplication:app gesture:gesture
+                                             includeUnassigned:includeUnassigned];
+}
 
-    // optimization for recognition commands
-    [recognitionMap release];
-    recognitionMap = [[NSMutableDictionary alloc] init];
-    optimize(recognitionCommands, recognitionMap);
++ (BOOL)gesturesEnabled { return enAll != 0; }
++ (BOOL)showsIcon { return [settings[@"ShowIcon"] boolValue]; }
++ (BOOL)toggleGestures {
+    int next = !enAll;
+    if (![self setKey:@"enAll" withInt:next]) return NO;
+    enAll = next;
+    return YES;
 }
 
 + (void)loadSettings {
-    NSString *plistPath = [@"~/Library/Preferences/com.jitouch.Jitouch.plist" stringByStandardizingPath];
-
-    NSData *plistXML = [[NSFileManager defaultManager] contentsAtPath:plistPath];
-    NSError *error = nil;
-    NSDictionary *newSettings = [NSPropertyListSerialization
-                             propertyListWithData:plistXML
-                             options:NSPropertyListMutableContainersAndLeaves
-                             format:NULL
-                             error:&error];
-    [Settings loadSettings2:newSettings];
-}
-
-+ (void)loadSettings:(id)sender {
-    @synchronized(sender) {
-        if (hasloaded)
-            return;
-        [Settings loadSettings];
-        hasloaded = YES;
-    }
+    NSDictionary *values = [JTPreferenceStore loadDomain:(__bridge NSString *)appID seed:^(NSDictionary *missing) {
+        [self writeValues:missing];
+    }];
+    settings = [values mutableCopy];
+    [self publishSettings];
 }
 
 @end

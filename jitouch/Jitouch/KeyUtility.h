@@ -13,6 +13,8 @@
 }
 
 - (void)simulateKeyCode:(CGKeyCode)code ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd;
+// Captured shortcuts bypass layout remapping to reproduce the physical keys pressed.
+- (void)simulatePhysicalKeyCode:(CGKeyCode)code ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd;
 - (void)simulateKey:(NSString *)key ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd;
 - (void)simulateSpecialKey:(int)key;
 - (CGKeyCode)charToCode:(NSString*) chr;

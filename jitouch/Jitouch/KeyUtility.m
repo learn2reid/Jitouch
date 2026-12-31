@@ -8,18 +8,17 @@
 #import "KeyUtility.h"
 #import <Carbon/Carbon.h>
 
-// to suppress "'CGPostKeyboardEvent' is deprecated" warnings
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-
 @implementation KeyUtility
 
-static CGKeyCode a[128];
+static CGKeyCode layout[128];
 
 static void languageChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    CGKeyCode a[128];
     for (int i = 0; i < 128; i++)
         a[i] = (CGKeyCode)i;
 
-    NSString *inputSource = (NSString*)TISGetInputSourceProperty(TISCopyCurrentKeyboardInputSource(), kTISPropertyLocalizedName);
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    NSString *inputSource = source ? (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyLocalizedName) : nil;
     if ([inputSource isEqualToString:@"Dvorak"] || [inputSource isEqualToString:@"Svorak"]) {
         a[13] = 43; //w -> ,
         a[12] = 7;  //q -> x
@@ -37,13 +36,22 @@ static void languageChanged(CFNotificationCenterRef center, void *observer, CFSt
         a[13] = 6;  //w -> z
         a[12] = 0;  //q -> a
     }
+    if (source) CFRelease(source);
+    @synchronized ([KeyUtility class]) {
+        memcpy(layout, a, sizeof(layout));
+    }
+}
+
+- (void)dealloc {
+    CFNotificationCenterRemoveObserver(CFNotificationCenterGetDistributedCenter(), (__bridge void *)self,
+                                       kTISNotifySelectedKeyboardInputSourceChanged, NULL);
 }
 
 - (id)init {
     self = [super init];
     if (self) {
         languageChanged(NULL, NULL, NULL, NULL, NULL);
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), self, languageChanged, kTISNotifySelectedKeyboardInputSourceChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), (__bridge void *)self, languageChanged, kTISNotifySelectedKeyboardInputSourceChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         keyMap = [[NSMutableDictionary alloc] init];
         for (CGKeyCode i = 0; i < 128; i++) {
             [keyMap setObject:[NSNumber numberWithUnsignedInt:i] forKey:[KeyUtility codeToChar:i]];
@@ -53,28 +61,32 @@ static void languageChanged(CFNotificationCenterRef center, void *observer, CFSt
 }
 
 - (void)simulateKeyCode:(CGKeyCode)code ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd {
+    if (code >= sizeof(layout) / sizeof(layout[0])) return;
+    CGKeyCode mapped;
+    @synchronized ([KeyUtility class]) {
+        mapped = layout[code];
+    }
+    [self simulatePhysicalKeyCode:mapped ShftDown:shft CtrlDown:ctrl AltDown:alt CmdDown:cmd];
+}
 
-     if (shft)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)56, true);
-     if (ctrl)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)59, true);
-     if (alt)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)58, true);
-     if (cmd)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)55, true);
+// Captured shortcuts already use physical key codes.
+- (void)simulatePhysicalKeyCode:(CGKeyCode)code ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd {
+    CGEventFlags flags = 0;
+    if (shft) flags |= kCGEventFlagMaskShift;
+    if (ctrl) flags |= kCGEventFlagMaskControl;
+    if (alt)  flags |= kCGEventFlagMaskAlternate;
+    if (cmd)  flags |= kCGEventFlagMaskCommand;
 
-     CGPostKeyboardEvent((CGCharCode)0, a[code], true);
-     CGPostKeyboardEvent((CGCharCode)0, a[code], false);
-
-     if (shft)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)56, false);
-     if (ctrl)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)59, false);
-     if (alt)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)58, false);
-     if (cmd)
-     CGPostKeyboardEvent((CGCharCode)0, (CGKeyCode)55, false);
-
+    CGEventRef keyDown = CGEventCreateKeyboardEvent(NULL, code, true);
+    CGEventRef keyUp = CGEventCreateKeyboardEvent(NULL, code, false);
+    if (keyDown && keyUp) {
+        CGEventSetFlags(keyDown, flags);
+        CGEventSetFlags(keyUp, flags);
+        CGEventPost(kCGSessionEventTap, keyDown);
+        CGEventPost(kCGSessionEventTap, keyUp);
+    }
+    if (keyDown) CFRelease(keyDown);
+    if (keyUp) CFRelease(keyUp);
 }
 
 - (void) simulateKey:(NSString *)key ShftDown:(BOOL)shft CtrlDown:(BOOL)ctrl AltDown:(BOOL)alt CmdDown:(BOOL)cmd {
@@ -83,15 +95,15 @@ static void languageChanged(CFNotificationCenterRef center, void *observer, CFSt
 }
 
 - (void)simulateSpecialKey:(int)key {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    @autoreleasepool {
 
-    NSEvent *event = [NSEvent otherEventWithType:NSSystemDefined location:NSZeroPoint modifierFlags:0xa00 timestamp:0 windowNumber:0 context:NULL subtype:8 data1:(key << 16) | (0xa00) data2:-1];
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:0xa00 timestamp:0 windowNumber:0 context:NULL subtype:8 data1:(key << 16) | (0xa00) data2:-1];
     CGEventPost(kCGSessionEventTap, [event CGEvent]);
 
-    NSEvent *event2 = [NSEvent otherEventWithType:NSSystemDefined location:NSZeroPoint modifierFlags:0xb00 timestamp:0 windowNumber:0 context:NULL subtype:8 data1:(key << 16) | (0xb00) data2:-1];
+    NSEvent *event2 = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:0xb00 timestamp:0 windowNumber:0 context:NULL subtype:8 data1:(key << 16) | (0xb00) data2:-1];
     CGEventPost(kCGSessionEventTap, [event2 CGEvent]);
 
-    [pool release];
+    }
 }
 
 - (CGKeyCode)charToCode:(NSString*) chr {

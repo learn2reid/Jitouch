@@ -1,0 +1,1524 @@
+//
+//  PrefsWindowController.m
+//  Jitouch
+//
+//  AppKit window and mapping editors for the SwiftUI settings panels.
+//  The controller retains its window across close and reopen.
+//
+
+#import "PrefsWindowController.h"
+#import "Jitouch-Swift.h"
+#import <ServiceManagement/ServiceManagement.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import "Settings.h"
+#import "GestureCatalog.h"
+#import "Gesture.h"
+#import "KeyUtility.h" // C6a: codeToChar: fallback for the shortcut display string
+
+#define kFingerSpacingSliderMin 0.05f
+#define kFingerSpacingSliderMax 0.6f
+#define kSidebarWidth          214.0f
+#define kCardCornerRadius      13.0f
+
+#pragma mark - Shortcut capture field (C6a, private to this file)
+
+// NSTextField subclass that captures a keyboard shortcut through the
+// responder chain — NO event tap: a global CGEventTap
+// (KeyTextView becomeFirstResponder) is deliberately NOT reproduced here,
+// because in the app it could interfere with the gesture engine's own taps.
+// The field becomes first responder when the capture panel opens and captures
+// keys via keyDown: (plain keys) and performKeyEquivalent: (modified combos,
+// which AppKit dispatches as key equivalents BEFORE keyDown: — the classic
+// shortcut-recorder pattern). flagsChanged: live-displays the modifiers
+// currently held. Modifier-only presses are ignored; any other key records
+// keyCode + device-independent modifierFlags and displays the capture string
+// in the existing mapping format.
+@interface ShortcutCaptureField : NSTextField {
+    unsigned short capturedKeyCode;
+    NSUInteger capturedModifierFlags;
+    BOOL hasCapture;
+    NSString *capturedDisplayString; // retained; restored when modifiers are released
+}
+@property (nonatomic, readonly) unsigned short capturedKeyCode;
+@property (nonatomic, readonly) NSUInteger capturedModifierFlags;
+@property (nonatomic, readonly) BOOL hasCapture;
+@end
+
+@implementation ShortcutCaptureField
+
+@synthesize capturedKeyCode, capturedModifierFlags, hasCapture;
+
+- (id)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self setEditable:NO];
+        [self setSelectable:NO];
+        [self setBezeled:YES];
+        [self setDrawsBackground:YES];
+        [self setAlignment:NSTextAlignmentCenter];
+        [self setFont:[NSFont systemFontOfSize:17]];
+        [self setTextColor:[NSColor secondaryLabelColor]];
+        [self setStringValue:@"Press keys…"]; // placeholder while empty
+    }
+    return self;
+}
+
+// Non-editable fields normally refuse first responder; the capture field must
+// receive keyDown: events, so force it.
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+// Common capture logic, shared by keyDown: and performKeyEquivalent:.
+// Modifier-only presses are ignored (defensive: they normally arrive as
+// flagsChanged:, not keyDown:). KeyCodes 54...62 are the left/right Command,
+// Shift, CapsLock, Option and Control keys; 63 is fn.
+- (void)captureKeyEvent:(NSEvent *)event {
+    unsigned short keyCode = [event keyCode];
+    if (keyCode >= 54 && keyCode <= 63)
+        return;
+    capturedKeyCode = keyCode;
+    capturedModifierFlags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    hasCapture = YES;
+    NSString *display = [self displayStringForEvent:event];
+    capturedDisplayString = display;
+    [self setTextColor:[NSColor labelColor]];
+    [self setStringValue:display];
+}
+
+// Plain keys (no modifiers) arrive here directly.
+- (void)keyDown:(NSEvent *)event {
+    [self captureKeyEvent:event];
+}
+
+// Modified combos are dispatched as key equivalents BEFORE keyDown: (the
+// classic shortcut-recorder problem — MASShortcut & co. override exactly
+// this). Capture modified keyDowns here and consume them: combos like Cmd+T
+// are captured, and Cmd-W / Cmd-Q never reach the menu while the field has
+// focus (cancellation is then by clicking Cancel only — see the panel
+// comment). Plain keys fall through to keyDown:.
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSUInteger flags = [event modifierFlags] & (NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    if ([event type] == NSEventTypeKeyDown && flags != 0) {
+        [self captureKeyEvent:event];
+        return YES; // consumed: the window and the menu never see it
+    }
+    return [super performKeyEquivalent:event];
+}
+
+// Live display of the modifiers currently held (order ⌃ ⌥ ⇧ ⌘).
+// Never sets hasCapture: a modifier alone is not a valid shortcut — only a
+// real key capture does. When no modifier is held, restores the captured
+// string (or the placeholder if nothing was captured yet).
+- (void)flagsChanged:(NSEvent *)event {
+    NSUInteger flags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSMutableString *modifiers = [NSMutableString string];
+    if (flags & NSEventModifierFlagControl) [modifiers appendString:@"⌃"];
+    if (flags & NSEventModifierFlagOption)  [modifiers appendString:@"⌥"];
+    if (flags & NSEventModifierFlagShift)   [modifiers appendString:@"⇧"];
+    if (flags & NSEventModifierFlagCommand) [modifiers appendString:@"⌘"];
+    if ([modifiers length] > 0) {
+        [self setTextColor:[NSColor labelColor]];
+        [self setStringValue:modifiers];
+    } else if (hasCapture) {
+        [self setTextColor:[NSColor labelColor]];
+        [self setStringValue:capturedDisplayString];
+    } else {
+        [self setTextColor:[NSColor secondaryLabelColor]];
+        [self setStringValue:@"Press keys…"];
+    }
+}
+
+
+// Builds the capture string for the command menu: modifiers in the order
+// ⌃ ⌥ ⇧ ⌘ (Control, Option, Shift, Command), then the special key name by
+// keyCode (arrows, return, tab, ...), or the key's character for normal keys.
+// The character comes from the event (charactersIgnoringModifiers: layout-
+// aware, using UCKeyTranslate — KeyUtility's
+// codeToChar: is US-layout-hardcoded with a numeric fallback, so it is only
+// the last-resort fallback here), capitalized for display.
+- (NSString *)displayStringForEvent:(NSEvent *)event {
+    NSMutableString *display = [NSMutableString string];
+    NSUInteger flags = capturedModifierFlags;
+    if (flags & NSEventModifierFlagControl) [display appendString:@"⌃"];
+    if (flags & NSEventModifierFlagOption)  [display appendString:@"⌥"];
+    if (flags & NSEventModifierFlagShift)   [display appendString:@"⇧"];
+    if (flags & NSEventModifierFlagCommand) [display appendString:@"⌘"];
+
+    NSString *key = nil;
+    switch (capturedKeyCode) {
+        case 123: key = @"←"; break; // left arrow
+        case 124: key = @"→"; break; // right arrow
+        case 125: key = @"↓"; break; // down arrow
+        case 126: key = @"↑"; break; // up arrow
+        case 36:  key = @"↩"; break; // return
+        case 48:  key = @"⇥"; break; // tab
+        case 49:  key = @"Space"; break;
+        case 51:  key = @"⌫"; break; // delete (backspace)
+        case 53:  key = @"⎋"; break; // escape
+        case 117: key = @"⌦"; break; // forward delete
+        case 76:  key = @"⌅"; break; // enter (keypad)
+        case 116: key = @"Page Up"; break;
+        case 121: key = @"Page Down"; break;
+        case 115: key = @"Home"; break;
+        case 119: key = @"End"; break;
+        case 122: key = @"F1"; break;
+        case 120: key = @"F2"; break;
+        case 99:  key = @"F3"; break;
+        case 118: key = @"F4"; break;
+        case 96:  key = @"F5"; break;
+        case 97:  key = @"F6"; break;
+        case 98:  key = @"F7"; break;
+        case 100: key = @"F8"; break;
+        case 101: key = @"F9"; break;
+        case 109: key = @"F10"; break;
+        case 103: key = @"F11"; break;
+        case 111: key = @"F12"; break;
+        default: break;
+    }
+    if (key == nil) {
+        NSString *characters = [event charactersIgnoringModifiers];
+        if ([characters length] > 0)
+            key = [characters capitalizedString];
+        else
+            key = [KeyUtility codeToChar:capturedKeyCode]; // last-resort fallback
+    }
+    [display appendString:key];
+    return display;
+}
+
+@end
+
+#pragma mark - Navigation
+
+// Keep the view-based source list separate from the gesture outlines.
+@interface PrefsSidebarController : NSViewController <NSTableViewDataSource, NSTableViewDelegate>
+@property (nonatomic, weak) NSTabView *tabs;
+@end
+
+@implementation PrefsSidebarController
+
+- (void)loadView {
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kSidebarWidth, 600)];
+    self.view = root;
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:root.bounds];
+    scroll.drawsBackground = NO;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.automaticallyAdjustsContentInsets = NO;
+    [root addSubview:scroll];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.topAnchor constant:12],
+        [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:root.bottomAnchor]
+    ]];
+
+    NSTableView *list = [[NSTableView alloc] initWithFrame:scroll.bounds];
+    list.headerView = nil;
+    list.style = NSTableViewStyleSourceList;
+    list.backgroundColor = NSColor.clearColor;
+    list.rowHeight = 36;
+    list.allowsEmptySelection = NO;
+    NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"Section"];
+    column.width = NSWidth(list.bounds);
+    [list addTableColumn:column];
+    scroll.documentView = list;
+    // A nonempty source list can select row zero during its first reload.
+    // Restore the saved selection before accepting selection notifications.
+    NSInteger selected = [self.tabs indexOfTabViewItem:self.tabs.selectedTabViewItem];
+    list.dataSource = self;
+    [list reloadData];
+    [list selectRowIndexes:[NSIndexSet indexSetWithIndex:selected] byExtendingSelection:NO];
+    list.delegate = self;
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    return self.tabs.numberOfTabViewItems;
+}
+
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    NSArray *symbols = @[@"gearshape.fill", @"rectangle.and.hand.point.up.left", @"magicmouse.fill", @"pencil.and.outline", @"info.circle.fill"];
+    NSArray *colors = @[NSColor.systemGrayColor, NSColor.systemBlueColor, NSColor.systemTealColor, NSColor.systemPurpleColor, NSColor.systemIndigoColor];
+    NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, column.width, tableView.rowHeight)];
+    NSImageView *icon = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbols[row] accessibilityDescription:nil]];
+    icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium];
+    icon.contentTintColor = NSColor.whiteColor;
+    icon.wantsLayer = YES;
+    icon.layer.backgroundColor = [colors[row] CGColor];
+    icon.layer.cornerRadius = 5;
+    icon.frame = NSMakeRect(2, 7, 22, 22);
+    icon.autoresizingMask = NSViewMinYMargin | NSViewMaxYMargin;
+    [cell addSubview:icon];
+    NSTextField *label = [NSTextField labelWithString:[self.tabs tabViewItemAtIndex:row].label];
+    label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    [label sizeToFit];
+    [label setFrameOrigin:NSMakePoint(31, floor((tableView.rowHeight - NSHeight(label.frame)) / 2))];
+    label.autoresizingMask = NSViewMinYMargin | NSViewMaxYMargin;
+    [cell addSubview:label];
+    cell.textField = label;
+    return cell;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    NSTableView *list = notification.object;
+    if (list.selectedRow < 0) return;
+    [self.tabs selectTabViewItemAtIndex:list.selectedRow];
+    self.view.window.title = self.tabs.selectedTabViewItem.label;
+    NSString *identifier = self.tabs.selectedTabViewItem.identifier;
+    if (![settings[@"LastTab"] isEqual:identifier]) [Settings setKey:@"LastTab" with:identifier];
+}
+
+@end
+
+static NSString *const PrefsOpenFileCommand = @"Open File...";
+static NSString *const PrefsOpenWebsiteCommand = @"Open Website...";
+static const NSInteger PrefsTargetTag = 1001;
+
+static NSString *PrefsFileTitle(NSString *path) {
+    NSString *verb = [Settings isAppleScript:path] ? @"Run AppleScript" : @"Open";
+    return [NSString stringWithFormat:@"%@ \"%@\"", verb, path.lastPathComponent];
+}
+
+// Each device keeps its own menu of built-in actions and captured shortcuts.
+// Popups take a copy so selecting a command only changes that gesture.
+@interface PrefsCommandColumn : NSTableColumn
+@property (nonatomic, strong) NSMenu *commands;
+@end
+
+@implementation PrefsCommandColumn
+@end
+
+@interface PrefsGestureRow : NSTableRowView
+@property (nonatomic) BOOL applicationRow;
+@end
+
+@implementation PrefsGestureRow
+- (void)drawBackgroundInRect:(NSRect)dirtyRect {
+    [super drawBackgroundInRect:dirtyRect];
+    if (self.applicationRow) {
+        [[NSColor.labelColor colorWithAlphaComponent:0.055] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0, 2) xRadius:10 yRadius:10] fill];
+    } else {
+        [NSColor.separatorColor setFill];
+        NSRectFillUsingOperation(NSMakeRect(14, NSMaxY(self.bounds) - 0.5,
+                                            MAX(0, NSWidth(self.bounds) - 28), 0.5),
+                                 NSCompositingOperationSourceOver);
+    }
+}
+@end
+
+static void showGesture(GesturePreviewView *preview, NSString *name, int device) {
+    preview.handed = device == MAGICMOUSE ? enMMHanded : device == TRACKPAD && enHanded;
+    if (device == CHARRECOGNITION)
+        preview.drawingSpacing = enOneDrawing && !enTwoDrawing ? 0 : fmin(0.625, fmax(0.2, charRegIndexRingDistance + 0.05));
+    [preview showGesture:name];
+}
+
+@interface GestureNameCell : NSTableCellView {
+    NSPopover *previewPopover;
+}
+@end
+
+@implementation GestureNameCell
+- (id)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        NSTrackingAreaOptions options = NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+        NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:options owner:self userInfo:nil];
+        [self addTrackingArea:area];
+    }
+    return self;
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowResignedKey:)
+                                               name:NSWindowDidResignKeyNotification object:self.window];
+    [self performSelector:@selector(showPreview) withObject:nil afterDelay:0.2];
+}
+
+- (void)showPreview {
+    if (previewPopover || !self.window.visible || NSIsEmptyRect(self.visibleRect)) return;
+    int device = (int)self.textField.tag;
+    GesturePreviewView *preview = [[GesturePreviewView alloc] initWithDevice:device];
+    showGesture(preview, self.textField.stringValue, device);
+    if (!preview.hasAnimation) return;
+
+    NSViewController *controller = [[NSViewController alloc] init];
+    controller.view = preview;
+    previewPopover = [[NSPopover alloc] init];
+    previewPopover.animates = NO;
+    previewPopover.contentViewController = controller;
+    [previewPopover showRelativeToRect:self.visibleRect ofView:self preferredEdge:NSMinXEdge];
+}
+
+- (void)hidePreview {
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showPreview) object:nil];
+    [(GesturePreviewView *)previewPopover.contentViewController.view stopTimer];
+    [previewPopover close];
+    previewPopover = nil;
+}
+
+- (void)windowResignedKey:(NSNotification *)notification {
+    [self hidePreview];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    [self hidePreview];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    [self hidePreview];
+    [super viewWillMoveToWindow:window];
+}
+
+- (void)prepareForReuse {
+    [self hidePreview];
+    [super prepareForReuse];
+}
+@end
+
+@interface PrefsWindowController () <JTSettingsActions, JTDeviceActions>
+@end
+
+@implementation PrefsWindowController
+
++ (PrefsWindowController *)sharedController {
+    static PrefsWindowController *shared = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        shared = [[PrefsWindowController alloc] initWithWindow:nil];
+    });
+    return shared;
+}
+
+#pragma mark - Control factories
+
+static NSSwitch *PrefsSwitch(CGFloat rightEdgeX, CGFloat centerY, id target, SEL action) {
+    NSSwitch *sw = [[NSSwitch alloc] initWithFrame:NSZeroRect];
+    [sw setPrefersCompactControlSizeMetrics:YES];
+    [sw sizeToFit];
+    NSRect frame = [sw frame];
+    frame.origin.x = rightEdgeX - frame.size.width;
+    frame.origin.y = centerY - floor(frame.size.height / 2.0);
+    [sw setFrame:frame];
+    [sw setTarget:target];
+    [sw setAction:action];
+    return sw;
+}
+
+// Derives the display name of an .app bundle, using the following fallback chain: localized
+// CFBundleDisplayName, then infoDictionary CFBundleDisplayName, CFBundleName,
+// CFBundleExecutable. Returns nil for unreadable bundles (callers skip them).
+static NSString *PrefsAppDisplayName(NSString *path) {
+    NSBundle *bundle = [NSBundle bundleWithPath:path];
+    NSDictionary *infoDict = [bundle localizedInfoDictionary];
+    NSString *displayName = [infoDict objectForKey:@"CFBundleDisplayName"];
+    if (!displayName) {
+        infoDict = [bundle infoDictionary];
+        displayName = [infoDict objectForKey:@"CFBundleDisplayName"];
+    }
+    if (!displayName)
+        displayName = [infoDict objectForKey:@"CFBundleName"];
+    if (!displayName)
+        displayName = [infoDict objectForKey:@"CFBundleExecutable"];
+    if (displayName && [displayName isEqualToString:@"RDC"])
+        displayName = @"Remote Desktop Connection";
+    return displayName;
+}
+
+#pragma mark - Window / UI construction (programmatic, no XIB)
+
+
+- (void)loadWindow {
+    NSRect contentRect = NSMakeRect(0, 0, 796, 658);
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:contentRect
+                                                  styleMask:(NSWindowStyleMaskTitled |
+                                                             NSWindowStyleMaskClosable |
+                                                             NSWindowStyleMaskMiniaturizable |
+                                                             NSWindowStyleMaskResizable |
+                                                             NSWindowStyleMaskFullSizeContentView)
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+    window.releasedWhenClosed = NO;
+    window.delegate = self;
+    window.hidesOnDeactivate = NO;
+    window.title = @"General";
+    window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"JitouchSettings"];
+    window.titlebarAppearsTransparent = YES;
+    window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    window.contentMinSize = NSMakeSize(700, 638);
+    [self setWindow:window];
+
+    NSViewController *detail = [[NSViewController alloc] init];
+    detail.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(contentRect) - kSidebarWidth, NSHeight(contentRect))];
+    mainTabView = [[NSTabView alloc] initWithFrame:detail.view.bounds];
+    mainTabView.tabViewType = NSNoTabsNoBorder;
+    mainTabView.drawsBackground = NO;
+    mainTabView.translatesAutoresizingMaskIntoConstraints = NO;
+    [detail.view addSubview:mainTabView];
+    NSLayoutGuide *area = detail.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [mainTabView.topAnchor constraintEqualToAnchor:area.topAnchor],
+        [mainTabView.bottomAnchor constraintEqualToAnchor:area.bottomAnchor],
+        [mainTabView.leadingAnchor constraintEqualToAnchor:area.leadingAnchor],
+        [mainTabView.trailingAnchor constraintEqualToAnchor:area.trailingAnchor]
+    ]];
+
+    NSTabViewItem *generalItem = [[NSTabViewItem alloc] initWithIdentifier:@"General"];
+    [generalItem setLabel:@"General"];
+    settingsModel = [[JTSettingsModel alloc] initWithActions:self];
+    generalItem.view = [settingsModel makeGeneralView];
+    [mainTabView addTabViewItem:generalItem];
+
+    devicePanels = [[NSMutableArray alloc] initWithCapacity:3];
+    trackpadOutlineView = [self addDeviceTab:TRACKPAD];
+    magicMouseOutlineView = [self addDeviceTab:MAGICMOUSE];
+    recognitionOutlineView = [self addDeviceTab:CHARRECOGNITION];
+
+    [self addAboutTab];
+    NSString *lastTab = settings[@"LastTab"];
+    if ([lastTab isEqual:@"Characters"]) lastTab = @"Recognition";
+    NSInteger index = [mainTabView indexOfTabViewItemWithIdentifier:lastTab ?: @"General"];
+    [mainTabView selectTabViewItemAtIndex:index == NSNotFound ? 0 : index];
+    window.title = mainTabView.selectedTabViewItem.label;
+    PrefsSidebarController *sidebar = [[PrefsSidebarController alloc] init];
+    sidebar.tabs = mainTabView;
+    NSSplitViewController *split = [[NSSplitViewController alloc] init];
+    split.splitView.vertical = YES;
+    NSSplitViewItem *navigation = [NSSplitViewItem sidebarWithViewController:sidebar];
+    navigation.canCollapse = NO;
+    navigation.minimumThickness = kSidebarWidth;
+    navigation.maximumThickness = kSidebarWidth;
+    [split addSplitViewItem:navigation];
+    [split addSplitViewItem:[NSSplitViewItem splitViewItemWithViewController:detail]];
+    window.contentViewController = split;
+    [window setContentSize:contentRect.size];
+    [window center];
+    [self syncUIFromSettings];
+}
+
+- (void)addAboutTab {
+    NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:@"About"];
+    item.label = @"About";
+    item.view = [JTAboutPanel makeView];
+    [mainTabView addTabViewItem:item];
+}
+
+#pragma mark - Mac control
+
+- (BOOL)hasAccessibilityPermission {
+    // Read the current process's permission without triggering another system prompt.
+    return AXIsProcessTrusted();
+}
+
+- (void)refreshAccessibilityStatus {
+    [settingsModel updatePermission:[self hasAccessibilityPermission]];
+}
+
+- (void)openAccessibilitySettings:(id)sender {
+    // macOS 27.3 renamed the pane but kept the Privacy_Accessibility URL.
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    [NSWorkspace.sharedWorkspace openURL:url];
+}
+
+- (void)revealJitouch:(id)sender {
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[NSBundle.mainBundle.bundleURL]];
+}
+
+#pragma mark - Finger spacing calibration
+
+- (void)calibrateSpacing:(id)sender {
+    JTSettingsDialog *dialog = [[JTSettingsDialog alloc] init];
+    NSModalResponse response;
+    do {
+        __block float threshold = 0;
+        __block int previousCount = -1;
+        JTBeginFingerSpacingCalibration();
+        NSTimer *timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *tick) {
+            JTFingerSpacingProgress sample = JTFingerSpacingSnapshot();
+            if (previousCount == sample.count) return;
+            previousCount = sample.count;
+            if (sample.count < 2 * JTFingerSpacingTaps) {
+                BOOL first = sample.count < JTFingerSpacingTaps;
+                [dialog updateGuide:[NSString stringWithFormat:@"Step %d of 2 — Index and %@ fingers\n%d of %d taps",
+                    first ? 1 : 2, first ? @"middle" : @"ring", sample.count % JTFingerSpacingTaps, JTFingerSpacingTaps] ready:NO];
+            } else {
+                float value = (sample.widestMiddle + sample.narrowestRing) / 2;
+                if (sample.widestMiddle >= sample.narrowestRing ||
+                    value < kFingerSpacingSliderMin || value > kFingerSpacingSliderMax) {
+                    [dialog updateGuide:@"The two finger spacings were too similar or out of range. Start over and spread your index and ring fingers farther apart." ready:NO];
+                    return;
+                }
+                threshold = value;
+                [dialog updateGuide:[NSString stringWithFormat:@"Calibration complete.\nRecommended spacing: %.1f%% of trackpad width.", value * 100] ready:YES];
+            }
+        }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+        [timer fire];
+        response = [dialog calibrate:self.window];
+        [timer invalidate];
+        JTEndFingerSpacingCalibration();
+        if (response == NSAlertThirdButtonReturn + 1) {
+            settingsModel.fingerSpacing = 0.33;
+        } else if (response == NSAlertFirstButtonReturn && threshold > 0) {
+            settingsModel.fingerSpacing = threshold;
+        }
+    } while (response == NSAlertThirdButtonReturn);
+}
+
+#pragma mark - Device panels and mapping tables
+
+- (void)saveDeviceOptions:(NSDictionary<NSString *, NSNumber *> *)changes {
+    if ([Settings setValues:changes]) {
+        [Settings applyScalarSettings];
+        turnOffGestures();
+    }
+    [settingsModel updatePreferences:settings];
+}
+
+- (NSOutlineView *)addDeviceTab:(int)device {
+    NSString *label = [self deviceNameForDevice:device];
+    NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:label];
+    item.label = label;
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 440, 300)];
+    [scroll setHasVerticalScroller:YES];
+    [scroll setHasHorizontalScroller:YES];
+    scroll.borderType = NSNoBorder;
+    scroll.wantsLayer = YES;
+    scroll.layer.cornerRadius = kCardCornerRadius;
+    scroll.layer.masksToBounds = YES;
+
+    NSOutlineView *outline = [[NSOutlineView alloc] initWithFrame:[scroll bounds]];
+
+    NSTableColumn *gestureCol = [[NSTableColumn alloc] initWithIdentifier:@"Gesture"];
+    [[gestureCol headerCell] setStringValue:@"Gesture"];
+    // Start narrow so AppKit can fit all columns before the first SwiftUI layout.
+    gestureCol.minWidth = 152;
+    gestureCol.width = gestureCol.minWidth;
+    [gestureCol setResizingMask:NSTableColumnAutoresizingMask | NSTableColumnUserResizingMask];
+    [gestureCol setEditable:NO]; // gesture names stay read-only
+    [outline addTableColumn:gestureCol];
+
+    PrefsCommandColumn *commandCol = [[PrefsCommandColumn alloc] initWithIdentifier:@"Command"];
+    commandCol.title = @"Command";
+    commandCol.width = 164;
+    commandCol.minWidth = 110;
+    commandCol.resizingMask = NSTableColumnUserResizingMask;
+    NSMenu *commandMenu = [[NSMenu alloc] initWithTitle:@""];
+    for (NSString *title in [GestureCatalog commandsForDevice:device]) {
+        if ([title isEqualToString:@"---"])
+            [commandMenu addItem:[NSMenuItem separatorItem]];
+        else
+            [commandMenu addItemWithTitle:title action:NULL keyEquivalent:@""];
+    }
+    [commandMenu addItem:[NSMenuItem separatorItem]];
+    [commandMenu addItemWithTitle:@"-" action:NULL keyEquivalent:@""];
+    [commandMenu addItem:[NSMenuItem separatorItem]];
+    [commandMenu addItemWithTitle:@"Shortcut…" action:NULL keyEquivalent:@""];
+    commandCol.commands = commandMenu;
+    [outline addTableColumn:commandCol];
+
+    NSTableColumn *enableCol = [[NSTableColumn alloc] initWithIdentifier:@"Enable"];
+    enableCol.title = @"Enabled";
+    enableCol.headerCell.alignment = NSTextAlignmentCenter;
+    enableCol.width = 72;
+    enableCol.minWidth = 66;
+    enableCol.resizingMask = NSTableColumnUserResizingMask;
+    [outline addTableColumn:enableCol];
+
+    outline.target = self;
+    outline.doubleAction = @selector(changeGesture:);
+    [outline setOutlineTableColumn:gestureCol];
+    [outline setDelegate:self];
+    [outline setDataSource:self];
+    outline.rowHeight = 42;
+    outline.indentationPerLevel = 18;
+    outline.intercellSpacing = NSMakeSize(8, 0);
+    outline.style = NSTableViewStyleFullWidth;
+    outline.autoresizingMask = NSViewWidthSizable;
+    outline.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
+    [scroll setDocumentView:outline];
+    JTDevicePanel *panel = [[JTDevicePanel alloc] initWithDevice:device actions:self];
+    [devicePanels addObject:panel];
+    item.view = [panel makeViewWithModel:settingsModel scroll:scroll];
+    [mainTabView addTabViewItem:item];
+    return outline;
+}
+
+- (NSArray *)commandsForOutlineView:(NSOutlineView *)outlineView {
+    if (outlineView == trackpadOutlineView) return trackpadCommands;
+    if (outlineView == magicMouseOutlineView) return magicMouseCommands;
+    if (outlineView == recognitionOutlineView) return recognitionCommands;
+    return nil;
+}
+
+- (void)reloadDeviceOutlines {
+    for (NSOutlineView *outline in @[trackpadOutlineView, magicMouseOutlineView, recognitionOutlineView]) {
+        PrefsCommandColumn *column = (id)[outline tableColumnWithIdentifier:@"Command"];
+        for (NSDictionary *app in [self commandsForOutlineView:outline])
+            for (NSDictionary *gesture in app[@"Gestures"])
+                [self rememberShortcut:gesture inMenu:column.commands];
+        [outline reloadData];
+    }
+    [self updateMappingButtons]; // C4a/C4b: the reload may have invalidated the selection
+}
+
+#pragma mark - NSOutlineViewDataSource
+
+// Items: nil = root -> app dicts ({Application, Path, Gestures:[...]});
+// app dict -> its gesture dicts ({Gesture, Command, Enable, ...}); gesture dict = leaf.
+// An item is an app-level row iff it has a "Gestures" key.
+
+- (NSInteger)outlineView:(NSOutlineView *)outlineView numberOfChildrenOfItem:(id)item {
+    if (item == nil)
+        return [[self commandsForOutlineView:outlineView] count];
+    NSArray *gestures = [item objectForKey:@"Gestures"];
+    return gestures ? [gestures count] : 0;
+}
+
+- (id)outlineView:(NSOutlineView *)outlineView child:(NSInteger)index ofItem:(id)item {
+    if (item == nil)
+        return [[self commandsForOutlineView:outlineView] objectAtIndex:index];
+    return [[item objectForKey:@"Gestures"] objectAtIndex:index];
+}
+
+- (BOOL)outlineView:(NSOutlineView *)outlineView isItemExpandable:(id)item {
+    if (item == nil) return NO;
+    return ([item objectForKey:@"Gestures"] != nil);
+}
+
+#pragma mark - Gesture rows
+
+- (NSTableRowView *)outlineView:(NSOutlineView *)outline rowViewForItem:(id)item {
+    PrefsGestureRow *row = [outline makeViewWithIdentifier:@"MappingRow" owner:self];
+    if (!row) {
+        row = [[PrefsGestureRow alloc] initWithFrame:NSZeroRect];
+        row.identifier = @"MappingRow";
+    }
+    row.applicationRow = item[@"Gestures"] != nil;
+    return row;
+}
+
+// The shortcuts remain available as choices for other gestures in this device.
+- (void)rememberShortcut:(NSDictionary *)item inMenu:(NSMenu *)menu {
+    NSString *title = item[@"Command"];
+    if (!item[@"IsAction"] || [item[@"IsAction"] boolValue] || !title.length ||
+        [menu indexOfItemWithTitle:title] >= 0)
+        return;
+
+    // Keep the trailing separators, unassigned command and capture action last.
+    NSMenuItem *entry = [menu insertItemWithTitle:title action:NULL keyEquivalent:@""
+                                         atIndex:menu.numberOfItems - 4];
+    entry.representedObject = @{@"Command": title, @"ModifierFlags": item[@"ModifierFlags"] ?: @0,
+                                @"KeyCode": item[@"KeyCode"] ?: @0};
+}
+
+// The target belongs to this row only. Remove it before reusing a popup.
+- (void)configureCommandPopup:(NSPopUpButton *)popup menu:(NSMenu *)menu mapping:(NSDictionary *)item {
+    NSString *fixed = [GestureCatalog fixedCommandForGesture:item[@"Gesture"] device:(int)popup.tag];
+    if (fixed) {
+        // Leave older, unassigned rows untouched until the user picks the command.
+        [popup removeAllItems];
+        [popup addItemWithTitle:fixed];
+        if (![item[@"Command"] isEqual:fixed]) {
+            [popup addItemWithTitle:item[@"Command"] ?: @"-"];
+            [popup selectItemAtIndex:1];
+        }
+        popup.toolTip = popup.titleOfSelectedItem;
+        return;
+    }
+    NSMenuItem *oldTarget = [popup.menu itemWithTag:PrefsTargetTag];
+    if (oldTarget) [popup.menu removeItem:oldTarget];
+    if (popup.numberOfItems != menu.numberOfItems)
+        popup.menu = [menu copy];
+
+    NSOutlineView *outline = [self outlineViewForDevice:(int)popup.tag];
+    BOOL safari = [[[outline parentForItem:item] objectForKey:@"Application"] isEqual:@"Safari"];
+    for (NSString *title in @[@"Select Tab Above Cursor", @"Quick Tab Switching"]) {
+        // Keep existing bindings visible even if they came from an older catalog.
+        [popup.menu itemWithTitle:title].hidden = !safari && ![item[@"Command"] isEqual:title];
+    }
+    NSString *path = item[@"OpenFilePath"];
+    NSString *website = item[@"OpenURL"];
+    if ([item[@"IsAction"] boolValue] && (path.length || website.length)) {
+        NSInteger index = [popup indexOfItemWithTitle:path.length ? PrefsOpenFileCommand : PrefsOpenWebsiteCommand];
+        NSString *title = path.length ? PrefsFileTitle(path) : [NSString stringWithFormat:@"Open \"%@\"", website];
+        NSMenuItem *target = [popup.menu insertItemWithTitle:title
+                                                     action:NULL keyEquivalent:@"" atIndex:index + 1];
+        target.tag = PrefsTargetTag;
+        [popup selectItem:target];
+        popup.toolTip = path.length ? path : website;
+    } else {
+        NSString *title = item[@"Command"];
+        // Older builds saved the picker label itself without a target.
+        BOOL valid = title && ![title isEqual:PrefsOpenFileCommand] && ![title isEqual:PrefsOpenWebsiteCommand] && [menu itemWithTitle:title];
+        [popup selectItemWithTitle:valid ? title : @"-"];
+        popup.toolTip = popup.titleOfSelectedItem;
+    }
+}
+
+// A cell wrapper lets AppKit resize columns without stretching the switch.
+- (NSView *)outlineView:(NSOutlineView *)outline viewForTableColumn:(NSTableColumn *)column item:(id)item {
+    NSArray *gestures = item[@"Gestures"];
+    BOOL isApp = gestures != nil;
+    BOOL isName = [column.identifier isEqualToString:@"Gesture"];
+    BOOL isCommand = [column.identifier isEqualToString:@"Command"];
+    if (isApp && isCommand) return nil;
+
+    NSString *identifier = isApp ? (isName ? @"AppName" : @"ActiveCount") : column.identifier;
+    NSTableCellView *cell = [outline makeViewWithIdentifier:identifier owner:self];
+    if (!cell) {
+        Class cellClass = isName && !isApp ? GestureNameCell.class : NSTableCellView.class;
+        cell = [[cellClass alloc] initWithFrame:NSMakeRect(0, 0, column.width, outline.rowHeight)];
+        cell.identifier = identifier;
+        NSControl *control;
+        if (isApp && !isName) {
+            NSButton *button = [NSButton buttonWithTitle:@"" target:self action:@selector(toggleAppGestures:)];
+            button.controlSize = NSControlSizeSmall;
+            button.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
+            control = button;
+        } else if (isName) {
+            NSTextField *label = [NSTextField wrappingLabelWithString:@""];
+            label.maximumNumberOfLines = 2;
+            label.selectable = NO;
+            label.font = [NSFont systemFontOfSize:13 weight:isApp ? NSFontWeightSemibold : NSFontWeightRegular];
+            cell.textField = label;
+            control = label;
+        } else if (isCommand) {
+            NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            popup.controlSize = NSControlSizeSmall;
+            popup.font = [NSFont systemFontOfSize:12];
+            popup.target = self;
+            popup.action = @selector(editMapping:);
+            control = popup;
+        } else {
+            control = PrefsSwitch(0, 0, self, @selector(editMapping:));
+        }
+        control.tag = [self deviceForOutlineView:outline];
+        [cell addSubview:control];
+        control.translatesAutoresizingMaskIntoConstraints = NO;
+        [control.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor].active = YES;
+        if (isApp && isName) {
+            NSImageView *icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+            icon.translatesAutoresizingMaskIntoConstraints = NO;
+            icon.contentTintColor = NSColor.secondaryLabelColor;
+            [cell addSubview:icon];
+            cell.imageView = icon;
+            [NSLayoutConstraint activateConstraints:@[
+                [icon.widthAnchor constraintEqualToConstant:18],
+                [icon.heightAnchor constraintEqualToConstant:18],
+                [icon.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+                [icon.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+                [control.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:7],
+                [control.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor]
+            ]];
+        } else if (isName || isCommand || isApp) {
+            [control.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor].active = YES;
+            [control.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor].active = YES;
+        } else {
+            [control.centerXAnchor constraintEqualToAnchor:cell.centerXAnchor].active = YES;
+        }
+    }
+
+    NSString *gesture = item[@"Gesture"];
+    if (isName) {
+        cell.textField.stringValue = (isApp ? item[@"Application"] : gesture) ?: @"";
+        cell.toolTip = isApp ? cell.textField.stringValue : nil;
+        cell.textField.textColor = (isApp || [item[@"Enable"] boolValue]) ? NSColor.labelColor : NSColor.secondaryLabelColor;
+        if (isApp) {
+            NSString *path = item[@"Path"];
+            cell.imageView.image = path.length ? [NSWorkspace.sharedWorkspace iconForFile:path]
+                : [NSImage imageWithSystemSymbolName:@"square.grid.2x2.fill" accessibilityDescription:nil];
+        }
+    } else if (isApp) {
+        NSUInteger active = 0;
+        for (NSDictionary *entry in gestures)
+            if ([entry[@"Enable"] boolValue]) active++;
+        NSButton *button = cell.subviews.firstObject;
+        button.title = [NSString stringWithFormat:@"%lu / %lu", (unsigned long)active, (unsigned long)gestures.count];
+        button.enabled = gestures.count > 0;
+        button.toolTip = active < gestures.count ? @"Enable all gestures" : @"Disable all gestures";
+        button.accessibilityLabel = [NSString stringWithFormat:@"%@ for %@", button.toolTip, item[@"Application"]];
+    } else if (isCommand) {
+        NSPopUpButton *popup = cell.subviews.firstObject;
+        NSMenu *menu = [(PrefsCommandColumn *)column commands];
+        [self configureCommandPopup:popup menu:menu mapping:item];
+        popup.accessibilityLabel = [NSString stringWithFormat:@"Command for %@", gesture];
+    } else {
+        NSSwitch *toggle = cell.subviews.firstObject;
+        toggle.state = [item[@"Enable"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        toggle.accessibilityLabel = [NSString stringWithFormat:@"Enable %@", gesture];
+    }
+    return cell;
+}
+
+// C4a/C4b: keep the "+"/"−" buttons in sync with the selection of each tab.
+- (void)outlineViewSelectionDidChange:(NSNotification *)notification {
+    [self updateMappingButtons];
+}
+
+#pragma mark - NSOutlineViewDataSource (editing, C3)
+
+- (int)deviceForOutlineView:(NSOutlineView *)outlineView {
+    if (outlineView == trackpadOutlineView) return TRACKPAD;
+    if (outlineView == magicMouseOutlineView) return MAGICMOUSE;
+    if (outlineView == recognitionOutlineView) return CHARRECOGNITION;
+    return -1;
+}
+
+- (NSOutlineView *)outlineViewForDevice:(int)device {
+    switch (device) {
+        case TRACKPAD:        return trackpadOutlineView;
+        case MAGICMOUSE:      return magicMouseOutlineView;
+        case CHARRECOGNITION: return recognitionOutlineView;
+    }
+    return nil;
+}
+
+- (NSString *)prefsKeyForDevice:(int)device {
+    switch (device) {
+        case TRACKPAD:        return @"TrackpadCommands";
+        case MAGICMOUSE:      return @"MagicMouseCommands";
+        case CHARRECOGNITION: return @"RecognitionCommands";
+    }
+    return nil;
+}
+
+- (BOOL)saveCommands:(NSArray *)commands forKey:(NSString *)key {
+    if (![Settings setKey:key with:commands]) {
+        [self refreshFromSettingsIncludingMappings:YES];
+        return NO;
+    }
+    [Settings publishSettings];
+    return YES;
+}
+
+- (NSString *)chooseFileForPath:(NSString *)path {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = @"Choose an application, file, or folder. Jitouch asks before running an AppleScript.";
+    panel.prompt = @"Choose";
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.treatsFilePackagesAsDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    NSString *directory = path.stringByDeletingLastPathComponent;
+    if (!directory.length || ![[NSFileManager defaultManager] fileExistsAtPath:directory])
+        directory = @"/Applications";
+    panel.directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
+    return [panel runModal] == NSModalResponseOK ? panel.URL.path : nil;
+}
+
+- (NSString *)websiteAddress:(NSString *)input {
+    NSString *address = [input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!address.length) return nil;
+    if (![address containsString:@"://"]) address = [@"https://" stringByAppendingString:address];
+    return [Settings websiteURL:address].absoluteString;
+}
+
+- (NSString *)chooseWebsite:(NSString *)current {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Open Website";
+    alert.informativeText = @"Enter a website address. Jitouch uses HTTPS by default.";
+    NSTextField *field = [NSTextField textFieldWithString:current ?: @""];
+    field.frame = NSMakeRect(0, 0, 340, 24);
+    field.placeholderString = @"https://example.com";
+    field.accessibilityLabel = @"Website address";
+    alert.accessoryView = field;
+    [alert addButtonWithTitle:@"Save"];
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\033";
+    alert.window.initialFirstResponder = field;
+    while ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSString *address = [self websiteAddress:field.stringValue];
+        if (address) return address;
+        alert.informativeText = @"Enter a valid HTTP or HTTPS address without a username or password.";
+    }
+    return nil;
+}
+
+- (void)editMapping:(NSControl *)sender {
+    // Resolve the current row on click. Views can be reused after scrolling,
+    // reordering or expanding applications, independently of the selection.
+    int device = (int)sender.tag;
+    NSOutlineView *outlineView = [self outlineViewForDevice:device];
+    NSInteger row = [outlineView rowForView:sender];
+    if (!outlineView || row < 0) return;
+    NSDictionary *item = [outlineView itemAtRow:row];
+    if (!item || item[@"Gestures"]) return;
+
+    // Keep the row alive if a settings notification arrives during a modal panel.
+    NSArray *commands = [self commandsForOutlineView:outlineView];
+    if (!commands) return;
+    BOOL isCommand = [sender isKindOfClass:[NSPopUpButton class]];
+    id newValue = nil;
+    NSString *filePath = nil;
+    NSString *website = nil;
+    NSDictionary *shortcut = nil;
+    if (isCommand) {
+        NSPopUpButton *popup = (NSPopUpButton *)sender;
+        NSMenuItem *selected = popup.selectedItem;
+        if (!selected || selected.isSeparatorItem) return;
+        NSString *title = selected.title;
+        newValue = title.length ? title : @"-";
+        BOOL editTarget = selected.tag == PrefsTargetTag;
+        BOOL chooseFile = [title isEqual:PrefsOpenFileCommand] || (editTarget && item[@"OpenFilePath"]);
+        BOOL chooseWebsite = [title isEqual:PrefsOpenWebsiteCommand] || (editTarget && !chooseFile);
+        if (chooseFile || chooseWebsite || [title isEqual:@"Shortcut…"]) {
+            // Restore the saved selection before the modal loop. Cancelling leaves it intact.
+            PrefsCommandColumn *column = (id)[outlineView tableColumnWithIdentifier:@"Command"];
+            [self configureCommandPopup:popup menu:column.commands mapping:item];
+            if (chooseFile) {
+                filePath = [self chooseFileForPath:item[@"OpenFilePath"]];
+                if (!filePath.length) return;
+                newValue = PrefsFileTitle(filePath);
+            } else if (chooseWebsite) {
+                website = [self chooseWebsite:item[@"OpenURL"]];
+                if (!website.length) return;
+                newValue = [NSString stringWithFormat:@"Open \"%@\"", website];
+            } else {
+                shortcut = [self runShortcutCapturePanelForGestureName:item[@"Gesture"]];
+                if (!shortcut) return;
+            }
+            if (commands != [self commandsForOutlineView:outlineView]) return;
+        } else {
+            // Previously captured shortcuts carry their key code and modifiers.
+            shortcut = selected.representedObject;
+        }
+    } else {
+        newValue = @([(NSSwitch *)sender state] == NSControlStateValueOn);
+    }
+
+    // Locate the edited gesture in the tree.
+    id parent = [outlineView parentForItem:item];
+    NSUInteger appIndex = (parent != nil) ? [commands indexOfObjectIdenticalTo:parent] : NSNotFound;
+    NSUInteger gestureIndex = (parent != nil) ? [[parent objectForKey:@"Gestures"] indexOfObjectIdenticalTo:item] : NSNotFound;
+    if (appIndex == NSNotFound || gestureIndex == NSNotFound)
+        return;
+
+    JTMappingEditor *editor = [[JTMappingEditor alloc] initWithCommands:commands];
+    if (![editor update:appIndex gesture:gestureIndex value:newValue file:filePath website:website shortcut:shortcut]) return;
+    NSArray *newCommands = editor.commands;
+    if ([self saveEditedRows:newCommands inOutline:outlineView] && shortcut) {
+        PrefsCommandColumn *column = (id)[outlineView tableColumnWithIdentifier:@"Command"];
+        [self rememberShortcut:newCommands[appIndex][@"Gestures"][gestureIndex] inMenu:column.commands];
+    }
+}
+
+- (void)toggleAppGestures:(NSButton *)sender {
+    NSOutlineView *outline = [self outlineViewForDevice:(int)sender.tag];
+    NSInteger row = [outline rowForView:sender];
+    if (row < 0) return;
+    NSDictionary *app = [outline itemAtRow:row];
+    NSArray *commands = [self commandsForOutlineView:outline];
+    if (!commands) return;
+    NSUInteger index = [commands indexOfObjectIdenticalTo:app];
+    if (index == NSNotFound || ![app[@"Gestures"] count]) return;
+    JTMappingEditor *editor = [[JTMappingEditor alloc] initWithCommands:commands];
+    if ([editor toggleAll:index]) [self saveEditedRows:editor.commands inOutline:outline];
+}
+
+- (BOOL)saveEditedRows:(NSArray *)newCommands inOutline:(NSOutlineView *)outlineView {
+    NSArray *commands = [self commandsForOutlineView:outlineView];
+    // The edited application gets a new identity. Restore disclosure and selection by
+    // position because changing a value does not change the tree structure.
+    NSMutableIndexSet *expanded = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < commands.count; i++)
+        if ([outlineView isItemExpanded:commands[i]]) [expanded addIndex:i];
+    NSIndexSet *selection = [outlineView.selectedRowIndexes copy];
+    NSPoint origin = outlineView.visibleRect.origin;
+    if (![self saveCommands:newCommands forKey:[self prefsKeyForDevice:[self deviceForOutlineView:outlineView]]]) return NO;
+    [outlineView reloadData];
+    [expanded enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+        [outlineView expandItem:newCommands[index]];
+    }];
+    [outlineView selectRowIndexes:selection byExtendingSelection:NO];
+    [outlineView scrollPoint:origin];
+    [self updateMappingButtons];
+    return YES;
+}
+
+#pragma mark - Mapping buttons state (C4a/C4b/C5b)
+
+// Returns the app dict targeted by the outline's selection: the selected item
+// itself for an app row, its parent app for a gesture row. nil when nothing
+// is selected.
+- (NSDictionary *)targetAppForOutlineView:(NSOutlineView *)outlineView {
+    NSInteger row = [outlineView selectedRow];
+    if (row < 0)
+        return nil;
+    id item = [outlineView itemAtRow:row];
+    if (item == nil)
+        return nil;
+    if ([item objectForKey:@"Gestures"] != nil)
+        return item; // app row selected
+    return [outlineView parentForItem:item]; // gesture row -> parent app
+}
+
+// Gestures of the device catalog (allGestures order) not yet present in the
+// app's "Gestures" array. "All Unassigned Gestures" is treated like any other
+// gesture. Used both to enable the "+" button and to fill the add panel popup.
+- (NSArray *)unmappedGesturesForApp:(NSDictionary *)app device:(int)device {
+    NSMutableArray *unmapped = [NSMutableArray array];
+    NSArray *mapped = [app objectForKey:@"Gestures"];
+    for (NSString *gesture in [GestureCatalog gesturesForDevice:device]) {
+        BOOL found = NO;
+        for (NSDictionary *existing in mapped) {
+            if ([[existing objectForKey:@"Gesture"] isEqualToString:gesture]) {
+                found = YES;
+                break;
+            }
+        }
+        if (!found)
+            [unmapped addObject:gesture];
+    }
+    return unmapped;
+}
+
+// Only update the button state. Rebuilding the table here would reset
+// the selection, scroll position and expanded application rows.
+- (void)updateMappingButtons {
+    for (JTDevicePanel *panel in devicePanels) {
+        NSOutlineView *outline = [self outlineViewForDevice:panel.device];
+        if (!outline) continue;
+        NSDictionary *target = [self targetAppForOutlineView:outline];
+        BOOL canAdd = target && [self unmappedGesturesForApp:target device:panel.device].count > 0;
+        [panel updateWithCanAdd:canAdd canRemove:outline.selectedRow >= 0
+                          empty:[self commandsForOutlineView:outline].count == 0];
+    }
+}
+
+#pragma mark - Remove mapping / app rule (C4a/C5b)
+
+// Removing an application also removes its mappings, including for All Applications.
+- (void)removeCommandForDevice:(int)device {
+    NSOutlineView *outlineView = [self outlineViewForDevice:device];
+    NSString *prefsKey = [self prefsKeyForDevice:device];
+    NSArray *commands = (outlineView != nil) ? [self commandsForOutlineView:outlineView] : nil;
+    if (outlineView == nil || prefsKey == nil || commands == nil)
+        return;
+
+    NSInteger row = [outlineView selectedRow];
+    id item = (row >= 0) ? [outlineView itemAtRow:row] : nil;
+    if (item == nil)
+        return; // empty selection: nothing to remove
+    BOOL isAppRow = ([item objectForKey:@"Gestures"] != nil);
+
+    // Locate the row in the tree (same lookup as the C3 editing path).
+    NSUInteger appIndex = NSNotFound;
+    NSUInteger gestureIndex = NSNotFound;
+    if (isAppRow) {
+        appIndex = [commands indexOfObjectIdenticalTo:item];
+    } else {
+        id parent = [outlineView parentForItem:item];
+        appIndex = (parent != nil) ? [commands indexOfObjectIdenticalTo:parent] : NSNotFound;
+        gestureIndex = (parent != nil) ? [[parent objectForKey:@"Gestures"] indexOfObjectIdenticalTo:item] : NSNotFound;
+    }
+    if (appIndex == NSNotFound || (!isAppRow && gestureIndex == NSNotFound))
+        return;
+
+    JTMappingEditor *editor = [[JTMappingEditor alloc] initWithCommands:commands];
+    if (![editor remove:appIndex gesture:gestureIndex] || ![self saveCommands:editor.commands forKey:prefsKey]) return;
+
+    if (isAppRow) {
+        [self reloadDeviceOutlines];
+        [self expandDeviceOutlines];
+        // Drop the selection deterministically: the removed row is gone, the
+        // buttons must gray out, and a second click must not delete the row
+        // that took its place.
+        [outlineView deselectAll:nil];
+        [self updateMappingButtons];
+    } else {
+        [outlineView reloadData];
+        [self expandDeviceOutlines];
+        [self updateMappingButtons];
+    }
+}
+
+#pragma mark - Add mapping (C4b)
+
+// Display name of a device, matching the tab labels (add panel title).
+- (NSString *)deviceNameForDevice:(int)device {
+    switch (device) {
+        case TRACKPAD:        return @"Trackpad";
+        case MAGICMOUSE:      return @"Magic Mouse";
+        case CHARRECOGNITION: return @"Recognition";
+    }
+    return @"";
+}
+
+- (void)addCommandForDevice:(int)device {
+    NSOutlineView *outline = [self outlineViewForDevice:device];
+    [self pickGestureInOutline:outline replacing:nil];
+}
+
+- (void)changeGesture:(NSOutlineView *)outline {
+    if (outline.clickedRow < 0 || outline.clickedColumn != [outline columnWithIdentifier:@"Gesture"]) return;
+    NSDictionary *item = [outline itemAtRow:outline.clickedRow];
+    if (item[@"Gesture"]) [self pickGestureInOutline:outline replacing:item];
+}
+
+- (void)pickGestureInOutline:(NSOutlineView *)outlineView replacing:(NSDictionary *)old {
+    int device = [self deviceForOutlineView:outlineView];
+    NSDictionary *app = old ? [outlineView parentForItem:old] : [self targetAppForOutlineView:outlineView];
+    if (!app) return;
+    NSArray *commands = [self commandsForOutlineView:outlineView];
+    if (!commands) return;
+    NSUInteger appIndex = [commands indexOfObjectIdenticalTo:app];
+    if (appIndex == NSNotFound) return;
+    NSArray *choices = [self unmappedGesturesForApp:app device:device];
+    if (!choices.count) return;
+    if (old) choices = [@[old[@"Gesture"]] arrayByAddingObjectsFromArray:choices];
+    NSString *gestureName = [self runMappingPanelForDevice:device gestures:choices appName:app[@"Application"] editing:old != nil];
+    if (!gestureName || [gestureName isEqual:old[@"Gesture"]] || commands != [self commandsForOutlineView:outlineView]) return;
+
+    NSUInteger index = old ? [app[@"Gestures"] indexOfObjectIdenticalTo:old] : NSNotFound;
+    if (old && index == NSNotFound) return;
+    JTMappingEditor *editor = [[JTMappingEditor alloc] initWithCommands:commands];
+    NSString *fixed = [GestureCatalog fixedCommandForGesture:gestureName device:device];
+    BOOL wasFixed = old && [GestureCatalog fixedCommandForGesture:old[@"Gesture"] device:device] != nil;
+    if (![editor insert:gestureName app:appIndex replacing:index catalog:[GestureCatalog gesturesForDevice:device]
+                  fixed:fixed wasFixed:wasFixed]) return;
+    NSArray *newCommands = editor.commands;
+    if (![self saveCommands:newCommands forKey:[self prefsKeyForDevice:device]]) return;
+
+    [outlineView reloadData];
+    [self expandDeviceOutlines];
+    [self updateMappingButtons];
+
+    // Select the new row and scroll it into view, so the
+    // user can immediately pick a command with the Command popup (C3).
+    NSInteger newRow = [outlineView rowForItem:newCommands[appIndex][@"Gestures"][editor.insertedIndex]];
+    if (newRow >= 0) {
+        [outlineView selectRowIndexes:[NSIndexSet indexSetWithIndex:newRow] byExtendingSelection:NO];
+        [outlineView scrollRowToVisible:newRow];
+    }
+}
+
+- (NSString *)runMappingPanelForDevice:(int)device gestures:(NSArray *)unmapped appName:(NSString *)appName editing:(BOOL)editing {
+    GesturePreviewView *preview = [[GesturePreviewView alloc] initWithDevice:device];
+    JTSettingsDialog *dialog = [[JTSettingsDialog alloc] init];
+    NSString *title = [NSString stringWithFormat:@"%@ Mapping — %@", editing ? @"Edit" : @"Add", [self deviceNameForDevice:device]];
+    NSInteger index = [dialog choose:title parent:self.window choices:unmapped application:appName editing:editing
+                             preview:preview onSelection:^NSString *(NSString *name) {
+        showGesture(preview, name, device);
+        if ([name isEqual:@"Four-Swipe-Left"] || [name isEqual:@"Four-Swipe-Right"])
+            return @"If macOS intercepts this swipe, change “Swipe between full-screen apps” in Trackpad → More Gestures.";
+        NSString *fixed = [GestureCatalog fixedCommandForGesture:name device:device];
+        return fixed ? [NSString stringWithFormat:@"This gesture sets the command to “%@”.", fixed] : @"";
+    }];
+    [preview stopTimer];
+    return index == NSNotFound ? nil : unmapped[index];
+}
+
+// C5a "Other…" open panel filter (NSOpenSavePanelDelegate): enable .app
+// bundles and directories — directories stay enabled so the user can still
+// navigate into folders like /Applications/Utilities, and .app bundles are
+// directories too; other files stay disabled. Only sent by our open panel.
+// The post-selection checks in runAddApplicationPanelForDevice: remain the
+// safety net if this delegate is ever not consulted.
+- (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
+    if (![sender isKindOfClass:[NSOpenPanel class]])
+        return YES; // not our open panel: default behavior
+    NSString *path = [url path];
+    if (path == nil)
+        return NO; // non-file URL
+    BOOL isDirectory = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDirectory] && isDirectory)
+        return YES; // directories (including .app bundles) stay enabled
+    return [[url pathExtension] isEqualToString:@"app"];
+}
+
+#pragma mark - Add application rule (C5a)
+
+// Append the new application without changing the order of existing rules.
+- (void)addApplicationForDevice:(int)device {
+    NSOutlineView *outlineView = [self outlineViewForDevice:device];
+    NSString *prefsKey = [self prefsKeyForDevice:device];
+    if (outlineView == nil || prefsKey == nil)
+        return;
+
+    NSDictionary *choice = [self runAddApplicationPanelForDevice:device];
+    if (choice == nil)
+        return; // cancelled, unreadable bundle, or open panel cancelled
+    NSString *name = [choice objectForKey:@"Application"];
+    NSString *path = [choice objectForKey:@"Path"];
+
+    // Re-read the tree after the modal loop.
+    // A nil tree (device key missing from the plist) starts from empty.
+    NSArray *commands = [self commandsForOutlineView:outlineView];
+    if (commands == nil)
+        commands = [NSArray array];
+
+    JTMappingEditor *editor = [[JTMappingEditor alloc] initWithCommands:commands];
+    if (![editor appendApplication:name path:path ?: @""]) return;
+    NSArray *newCommands = editor.commands;
+    if (![self saveCommands:newCommands forKey:prefsKey]) return;
+
+    // The app count changed: reloadDeviceOutlines refreshes every outline,
+    // the empty-state placeholders and the mapping button states.
+    [self reloadDeviceOutlines];
+    [self expandDeviceOutlines];
+
+    // Select the new app row and scroll it into view.
+    NSInteger newRow = [outlineView rowForItem:[newCommands lastObject]];
+    if (newRow >= 0) {
+        [outlineView selectRowIndexes:[NSIndexSet indexSetWithIndex:newRow] byExtendingSelection:NO];
+        [outlineView scrollRowToVisible:newRow];
+    }
+}
+
+- (NSDictionary *)runAddApplicationPanelForDevice:(int)device {
+    // Names already present in the device tree, excluded from the candidates
+    // (a duplicate would overwrite the engine's map entry).
+    NSMutableArray *existingNames = [NSMutableArray array];
+    for (NSDictionary *app in [self commandsForOutlineView:[self outlineViewForDevice:device]]) {
+        NSString *appName = [app objectForKey:@"Application"];
+        if (appName != nil)
+            [existingNames addObject:appName];
+    }
+
+    // Candidates: "All Applications" first (the engine fallback rule — the
+    // only way to re-create it after deletion, since it is neither Finder nor
+    // in /Applications; empty Path like the default trees), then Finder
+    // (fixed name/path), then the /Applications bundles
+    // sorted case-insensitively by display name. Same exclusion rule for all:
+    // names already present in the device tree are skipped.
+    NSMutableArray *candidates = [NSMutableArray array];
+    if (![existingNames containsObject:@"All Applications"])
+        [candidates addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                               @"All Applications", @"name",
+                               @"", @"path",
+                               nil]];
+    if (![existingNames containsObject:@"Finder"])
+        [candidates addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                               @"Finder", @"name",
+                               @"/System/Library/CoreServices/Finder.app", @"path",
+                               nil]];
+    NSMutableArray *apps = [NSMutableArray array];
+    for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/Applications" error:NULL]) {
+        if (![[file pathExtension] isEqualToString:@"app"])
+            continue;
+        NSString *path = [@"/Applications" stringByAppendingPathComponent:file];
+        NSString *name = PrefsAppDisplayName(path);
+        if (name == nil)
+            continue; // unreadable bundle: skip
+        if ([existingNames containsObject:name])
+            continue; // already in the tree
+        [apps addObject:[NSDictionary dictionaryWithObjectsAndKeys:name, @"name", path, @"path", nil]];
+    }
+    [apps sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [[a objectForKey:@"name"] caseInsensitiveCompare:[b objectForKey:@"name"]];
+    }];
+    [candidates addObjectsFromArray:apps];
+
+    JTSettingsDialog *dialog = [[JTSettingsDialog alloc] init];
+    NSArray *choices = [[candidates valueForKey:@"name"] arrayByAddingObject:@"Other…"];
+    NSInteger index = [dialog choose:@"Add Application" parent:self.window choices:choices application:nil
+                             editing:NO preview:nil onSelection:nil];
+    if (index == NSNotFound) return nil;
+    NSDictionary *selected = index < (NSInteger)candidates.count ? candidates[index] : nil;
+    NSString *name = selected[@"name"];
+    NSString *path = selected[@"path"];
+    if (path == nil) {
+        // "Other…": pick a .app bundle with an open panel. It runs after the
+        // panel's modal loop ended, so no nested modal session; cancelling
+        // aborts cleanly.
+        NSOpenPanel *openPanel = [NSOpenPanel openPanel];
+        // The macOS 27 SDK removed allowedFileExtensions: (and filtering with
+        // UTType would require linking UniformTypeIdentifiers, out of scope
+        // here): filter .app bundles through the open panel delegate instead
+        // (panel:shouldEnableURL: below). The post-selection checks after
+        // runModal remain the safety net.
+        [openPanel setTreatsFilePackagesAsDirectories:NO]; // .app bundles shown as files
+        [openPanel setCanChooseFiles:YES];
+        [openPanel setCanChooseDirectories:NO]; // plain folders stay navigable, not choosable
+        [openPanel setAllowsMultipleSelection:NO];
+        [openPanel setDirectoryURL:[NSURL fileURLWithPath:@"/Applications" isDirectory:YES]];
+        [openPanel setDelegate:self]; // panel:shouldEnableURL: enables .app bundles only
+        if ([openPanel runModal] != NSModalResponseOK)
+            return nil; // cancelled: nothing is added
+        path = [[openPanel URL] path];
+        if (![[path pathExtension] isEqualToString:@"app"])
+            return nil; // not an application bundle (filter safety net)
+        name = PrefsAppDisplayName(path);
+        if (name == nil)
+            return nil; // unreadable bundle
+    }
+
+    return [NSDictionary dictionaryWithObjectsAndKeys:name, @"Application", path, @"Path", nil];
+}
+
+#pragma mark - Restore defaults (C5c)
+
+// Confirm before replacing the mappings for this device.
+- (void)restoreDefaultsForDevice:(int)device {
+    NSOutlineView *outlineView = [self outlineViewForDevice:device];
+    NSString *prefsKey = [self prefsKeyForDevice:device];
+    NSWindow *window = [self window];
+    if (outlineView == nil || prefsKey == nil || window == nil)
+        return;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert setMessageText:@"Restore default settings?"];
+    [alert setInformativeText:[NSString stringWithFormat:@"Your current %@ settings will be deleted.", [self deviceNameForDevice:device]]];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse returnCode) {
+        if (returnCode == NSAlertFirstButtonReturn) // OK only; Cancel changes nothing
+            [self applyDefaultCommandsForDevice:device outlineView:outlineView prefsKey:prefsKey];
+    }];
+}
+
+- (void)applyDefaultCommandsForDevice:(int)device outlineView:(NSOutlineView *)outlineView prefsKey:(NSString *)prefsKey {
+    NSArray *defaultTree = [Settings defaultCommandsForDevice:device];
+    if (defaultTree == nil)
+        return; // unknown device: nothing to restore
+    if (![self saveCommands:defaultTree forKey:prefsKey]) return;
+
+    [self reloadDeviceOutlines];
+    [self expandDeviceOutlines];
+    [outlineView deselectAll:nil];
+    [self updateMappingButtons];
+}
+
+#pragma mark - Keyboard shortcut capture (C6a)
+
+- (NSDictionary *)runShortcutCapturePanelForGestureName:(NSString *)gestureName {
+    ShortcutCaptureField *field = [[ShortcutCaptureField alloc] initWithFrame:NSMakeRect(0, 0, 350, 30)];
+    JTSettingsDialog *dialog = [[JTSettingsDialog alloc] init];
+    if (![dialog capture:gestureName parent:self.window field:field] || !field.hasCapture) return nil;
+    return @{@"Command":field.stringValue, @"ModifierFlags":@(field.capturedModifierFlags), @"KeyCode":@(field.capturedKeyCode)};
+}
+
+#pragma mark - Launch at login
+
+// macOS owns this setting. Never persist a second copy in the gesture preferences.
+- (SMAppServiceStatus)loginItemStatus {
+    return SMAppService.mainAppService.status;
+}
+
+- (BOOL)setLaunchAtLogin:(BOOL)enabled error:(NSError **)error {
+    SMAppService *service = SMAppService.mainAppService;
+    return enabled ? [service registerAndReturnError:error] : [service unregisterAndReturnError:error];
+}
+
+- (void)openLoginItemSettings {
+    [SMAppService openSystemSettingsLoginItems];
+}
+
+- (SMAppServiceStatus)refreshLaunchAtLogin {
+    SMAppServiceStatus status = [self loginItemStatus];
+    [settingsModel updateLogin:status == SMAppServiceStatusEnabled
+             requiresApproval:status == SMAppServiceStatusRequiresApproval];
+    return status;
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (notification.object == self.window) {
+        [self refreshLaunchAtLogin];
+        [self refreshAccessibilityStatus];
+    }
+}
+
+- (void)changeLaunchAtLogin:(BOOL)enable {
+    SMAppServiceStatus status = [self loginItemStatus];
+    NSError *error = nil;
+    if (status != SMAppServiceStatusRequiresApproval && enable != (status == SMAppServiceStatusEnabled))
+        [self setLaunchAtLogin:enable error:&error];
+
+    status = [self refreshLaunchAtLogin];
+    if (enable == (status == SMAppServiceStatusEnabled)) return;
+    if (enable && status == SMAppServiceStatusRequiresApproval) {
+        [self openLoginItemSettings];
+        return;
+    }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Couldn’t change Launch at login";
+    alert.informativeText = error.localizedDescription ?: @"Check Jitouch in System Settings → General → Login Items & Extensions.";
+    [alert addButtonWithTitle:@"Open System Settings"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn) [self openLoginItemSettings];
+    }];
+}
+
+#pragma mark - Sync UI <-> globals
+
+- (void)refreshFromSettingsIncludingMappings:(BOOL)includeMappings {
+    if (!self.isWindowLoaded) return;
+    [self syncUIFromSettings];
+    if (includeMappings) {
+        [self reloadDeviceOutlines];
+        [self expandDeviceOutlines];
+    }
+}
+
+- (void)syncUIFromSettings {
+    [self refreshLaunchAtLogin];
+    [self refreshAccessibilityStatus];
+    [settingsModel updatePreferences:settings];
+}
+
+- (void)savePreference:(NSString *)key value:(NSNumber *)value {
+    BOOL saved = [Settings setKey:key with:value];
+    if (saved) {
+        [Settings applyScalarSettings];
+        if ([key isEqual:@"enAll"] && !value.boolValue)
+            turnOffGestures();
+        if ([key isEqual:@"enAll"] || [key isEqual:@"ShowIcon"])
+            [(JitouchAppDelegate *)NSApp.delegate refreshMenu];
+    }
+    // A failed save must also refresh SwiftUI's binding with the prior value.
+    [settingsModel updatePreferences:settings];
+}
+
+#pragma mark - Show
+
+// Expand application-level nodes by default so gestures are visible without clicking.
+- (void)expandDeviceOutlines {
+    for (NSOutlineView *ov in @[trackpadOutlineView, magicMouseOutlineView, recognitionOutlineView]) {
+        for (id app in [self commandsForOutlineView:ov]) {
+            [ov expandItem:app];
+        }
+    }
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    // The modal editors share this delegate. Only closing Settings ends
+    // Jitouch's presence in the Dock and the application switcher.
+    if (notification.object == self.window)
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+
+- (void)showWindow:(id)sender {
+    if (NSApp.modalWindow) {
+        [NSApp.modalWindow makeKeyAndOrderFront:sender];
+        return;
+    }
+    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // The Dock can reuse a stale tile when a menu-bar app becomes regular.
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *file = [bundle objectForInfoDictionaryKey:@"CFBundleIconFile"];
+        NSURL *url = file.length ? [bundle URLForResource:file withExtension:nil] : nil;
+        NSImage *icon = url ? [[NSImage alloc] initWithContentsOfURL:url] : nil;
+        if (icon)
+            NSApp.applicationIconImage = icon;
+    }
+    if ([self window] == nil) { [self loadWindow]; } // initWithWindow:nil ne déclenche PAS loadWindow automatiquement → on force la création
+    NSWindow *window = [self window];
+    if (window.miniaturized)
+        [window deminiaturize:sender];
+    if (!window.visible) {
+        [self syncUIFromSettings];
+        [self reloadDeviceOutlines];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self expandDeviceOutlines]; });
+    }
+    [window makeKeyAndOrderFront:sender];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+@end
